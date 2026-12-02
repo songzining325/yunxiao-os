@@ -99,9 +99,12 @@ jobs:
         run: |
           sudo bash ./build.sh --arch=${{ matrix.arch }} --profile="${PROFILE_ARG}"
 
-      - name: 显示产物
+      - name: 产物与校验
         run: |
           ls -lh out/
+          # build.sh 以 root 运行，out/ 属主是 root；不收回属主的话
+          # 下面这行写文件会 Permission denied 让整个 job 变红。
+          sudo chown -R "$(id -u):$(id -g)" out
           sha256sum out/*.iso | tee out/ci-SHA256SUMS.txt
 
       - name: 上传 artifact
