@@ -4,9 +4,13 @@
 [![Base: Debian 13 trixie](https://img.shields.io/badge/base-Debian%2013%20trixie-a80030)](https://www.debian.org/)
 [![Arch: amd64 | arm64](https://img.shields.io/badge/arch-amd64%20%7C%20arm64-4c8bf5)](#架构对照)
 [![Size: ~490 MB](https://img.shields.io/badge/ISO-~490%20MB-2ea44f)](#架构对照)
+[![build-iso](https://github.com/songzining325/yunxiao-os/actions/workflows/build-iso.yml/badge.svg)](https://github.com/songzining325/yunxiao-os/actions/workflows/build-iso.yml)
 
 Debian 13 (trixie) 派生的**可引导 Live 发行版**，双架构：`amd64` (x86_64) / `arm64` (aarch64)。
 自带硬盘安装器、持久化支持、品牌化引导菜单，一条命令出 ISO。
+
+**[下载预编译镜像](https://github.com/songzining325/yunxiao-os/releases)** — amd64 480 MB / arm64 487 MB，
+Live 用户 `yunxiao`，密码为空，`sudo` 免密。
 
 整个发行版由 `debootstrap` + `squashfs` + GRUB 从零拼出，不依赖任何现成发行版镜像或 remaster 工具。
 
