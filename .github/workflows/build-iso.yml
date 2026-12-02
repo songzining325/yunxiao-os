@@ -2,8 +2,15 @@ name: build-iso
 
 on:
   push:
-    branches: [main, master]
     tags: ["v*"]
+  pull_request:
+    paths:
+      - "build.sh"
+      - "scripts/**"
+      - "config/**"
+      - "overlay/**"
+      - "iso/**"
+      - ".github/workflows/**"
   workflow_dispatch:
     inputs:
       profile:
@@ -12,22 +19,66 @@ on:
         default: minimal
         type: choice
         options: [minimal, desktop]
+      publish:
+        description: "构建完成后发布到 Release（仅手动触发时可用）"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
+  # ---------------------------------------------------------------
+  # 快速门禁：PR 和任何 push 都跑，1 分钟内给出脚本层面的反馈
+  # ---------------------------------------------------------------
+  lint:
+    name: 脚本检查
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: bash 语法
+        run: |
+          bash -n build.sh
+          for f in scripts/*.sh; do
+            echo "-> $f"
+            bash -n "$f"
+          done
+          for f in overlay/usr/local/bin/*; do
+            if head -1 "$f" | grep -q 'bash'; then
+              echo "-> $f"
+              bash -n "$f"
+            fi
+          done
+
+      - name: shellcheck（仅提示，不阻断）
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          shellcheck -S warning build.sh scripts/*.sh overlay/usr/local/bin/* || true
+
+  # ---------------------------------------------------------------
+  # 真实构建：tag push 或手动触发；两个架构各自在原生 runner 上跑，
+  # 避免 qemu 全系统模拟。
+  # ---------------------------------------------------------------
   build:
-    name: ${{ matrix.arch }} / ${{ github.event.inputs.profile || 'minimal' }}
+    name: ${{ matrix.arch }} / ${{ inputs.profile || 'minimal' }}
+    needs: lint
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
         include:
-          # GitHub 托管的原生 arm64 runner，避免 qemu 全系统模拟
+          # grub 模块包是架构限定的：amd64 上装不到 grub-efi-arm64-bin，
+          # arm64 上也没有 grub-pc-bin。必须按架构分开装，否则 apt 直接报
+          # "Unable to locate package" 让整个 job 挂掉。
           - arch: amd64
             runner: ubuntu-24.04
+            grub: grub-pc-bin grub-efi-amd64-bin
           - arch: arm64
             runner: ubuntu-24.04-arm
+            grub: grub-efi-arm64-bin
 
     runs-on: ${{ matrix.runner }}
 
@@ -39,37 +90,37 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             debootstrap squashfs-tools xorriso mtools dosfstools \
-            grub-common grub-pc-bin grub-efi-amd64-bin grub-efi-arm64-bin \
+            grub-common ${{ matrix.grub }} \
             rsync uuid-runtime kmod file
-
-      - name: 校验脚本语法
-        run: |
-          bash -n build.sh
-          for f in scripts/*.sh overlay/usr/local/bin/*; do bash -n "$f"; done
 
       - name: 构建 ISO
         env:
-          PROFILE_ARG: ${{ github.event.inputs.profile || 'minimal' }}
+          PROFILE_ARG: ${{ inputs.profile || 'minimal' }}
         run: |
           sudo ./build.sh --arch=${{ matrix.arch }} --profile="${PROFILE_ARG}"
 
       - name: 显示产物
-        run: ls -lh out/
+        run: |
+          ls -lh out/
+          sha256sum out/*.iso | tee out/ci-SHA256SUMS.txt
 
-      - name: 上传 ISO
+      - name: 上传 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: yunxiaoos-${{ matrix.arch }}-${{ github.event.inputs.profile || 'minimal' }}
+          name: yunxiaoos-${{ matrix.arch }}-${{ inputs.profile || 'minimal' }}
           path: |
             out/*.iso
-            out/*.sha256
+            out/ci-SHA256SUMS.txt
           compression-level: 0        # ISO 已是压缩格式，别再压
           retention-days: 14
 
+  # ---------------------------------------------------------------
+  # 发布：只手动触发且勾了 publish 才跑，避免 tag push 自动覆盖已有 Release
+  # ---------------------------------------------------------------
   release:
     name: 发布
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -78,7 +129,9 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.ref_name }}
           files: artifacts/*
           generate_release_notes: true
