@@ -224,6 +224,9 @@ pkg clean / autoclean         # 清缓存
 
 `apt` / `apt-get` / `apt-cache` / `dpkg` / `dpkg-query` 全部保留，两套用法可混用。
 
+> **版本说明**：`pkg` 前端自源码首次提交起即在 `overlay/usr/local/bin/pkg`，从源码构建的镜像
+> 直接内置。仓库 Release 中挂的 1.0 预编译 ISO 早于该脚本合入，如需 `pkg` 请从源码构建。
+
 ---
 
 ## 写入 U 盘
