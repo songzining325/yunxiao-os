@@ -97,7 +97,7 @@ jobs:
         env:
           PROFILE_ARG: ${{ inputs.profile || 'minimal' }}
         run: |
-          sudo ./build.sh --arch=${{ matrix.arch }} --profile="${PROFILE_ARG}"
+          sudo bash ./build.sh --arch=${{ matrix.arch }} --profile="${PROFILE_ARG}"
 
       - name: 显示产物
         run: |
