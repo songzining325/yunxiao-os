@@ -36,7 +36,7 @@ jobs:
     name: 脚本检查
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: bash 语法
         run: |
@@ -83,7 +83,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: 安装构建依赖
         run: |
@@ -108,7 +108,7 @@ jobs:
           sha256sum out/*.iso | tee out/ci-SHA256SUMS.txt
 
       - name: 上传 artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: yunxiaoos-${{ matrix.arch }}-${{ inputs.profile || 'minimal' }}
           path: |
@@ -128,7 +128,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           path: artifacts
           merge-multiple: true
