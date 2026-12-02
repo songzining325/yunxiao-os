@@ -1,0 +1,35 @@
+# YunxiaoOS desktop — Xfce 图形桌面，叠加在 minimal 之上
+# 目标体积 1.1 - 1.4 GB
+
+xfce4
+xfce4-terminal
+xfce4-taskmanager
+xfce4-power-manager
+xfce4-notifyd
+xfce4-pulseaudio-plugin
+xfdesktop4
+thunar
+thunar-archive-plugin
+thunar-volman
+lightdm
+lightdm-gtk-greeter
+slick-greeter
+network-manager
+network-manager-gnome
+blueman
+pulseaudio
+pavucontrol
+alsa-utils
+fonts-noto-cjk
+fonts-noto-color-emoji
+fonts-dejavu
+firefox-esr
+mousepad
+ristretto
+galculator
+gparted
+gnome-disk-utility
+xdg-user-dirs
+xdg-utils
+libreoffice-calc
+libreoffice-writer

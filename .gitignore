@@ -1,0 +1,24 @@
+# ---- 构建产物 ----
+build/
+out/
+*.iso
+*.sha256
+*.md5
+*.img
+
+# ---- 运行时临时文件 ----
+*.log
+!build/build.log
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+
+# ---- 编辑器 / 系统 ----
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~

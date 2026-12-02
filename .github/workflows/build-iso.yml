@@ -1,0 +1,84 @@
+name: build-iso
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "构建变体"
+        required: true
+        default: minimal
+        type: choice
+        options: [minimal, desktop]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.arch }} / ${{ github.event.inputs.profile || 'minimal' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # GitHub 托管的原生 arm64 runner，避免 qemu 全系统模拟
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            debootstrap squashfs-tools xorriso mtools dosfstools \
+            grub-common grub-pc-bin grub-efi-amd64-bin grub-efi-arm64-bin \
+            rsync uuid-runtime kmod file
+
+      - name: 校验脚本语法
+        run: |
+          bash -n build.sh
+          for f in scripts/*.sh overlay/usr/local/bin/*; do bash -n "$f"; done
+
+      - name: 构建 ISO
+        env:
+          PROFILE_ARG: ${{ github.event.inputs.profile || 'minimal' }}
+        run: |
+          sudo ./build.sh --arch=${{ matrix.arch }} --profile="${PROFILE_ARG}"
+
+      - name: 显示产物
+        run: ls -lh out/
+
+      - name: 上传 ISO
+        uses: actions/upload-artifact@v4
+        with:
+          name: yunxiaoos-${{ matrix.arch }}-${{ github.event.inputs.profile || 'minimal' }}
+          path: |
+            out/*.iso
+            out/*.sha256
+          compression-level: 0        # ISO 已是压缩格式，别再压
+          retention-days: 14
+
+  release:
+    name: 发布
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

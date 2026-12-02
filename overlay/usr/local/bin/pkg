@@ -1,0 +1,173 @@
+#!/bin/bash
+#
+# pkg — Termux 风格的包管理前端（YunxiaoOS）
+#
+# Termux 的 pkg 本身并不是一个独立的包管理器，它只是一个把命令翻译成 apt 调用的
+# shell 包装脚本。本脚本在 YunxiaoOS 上复刻同一套命令语法，底层仍然走 dpkg/apt，
+# 仓库为 Debian trixie（/etc/apt/sources.list）。
+#
+# 为什么不能直接使用 Termux 的软件源（packages.termux.dev）：
+#   1. Termux 的 .deb 针对 Android bionic libc 编译，ABI 为 aarch64-linux-android /
+#      x86_64-linux-android，动态链接器路径与 glibc 系统不同，二进制无法启动；
+#   2. 安装前缀被硬编码为 /data/data/com.termux/files/usr，不符合 FHS；
+#   3. 全仓库依赖 libandroid-support、termux-exec 等 Android 专属包，形成闭环。
+# 因此这里只复用「命令行习惯」，不复用仓库。
+#
+set -o pipefail
+
+PROG=pkg
+VERSION=1.0.1
+
+if [ -t 1 ]; then
+    RST=$'\033[0m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+    GRN=$'\033[32m'; YEL=$'\033[33m'; RED=$'\033[31m'; CYA=$'\033[36m'
+else
+    RST=; BOLD=; DIM=; GRN=; YEL=; RED=; CYA=
+fi
+
+say()  { printf '%s%s%s %s\n' "$CYA" "$PROG" "$RST" "$*"; }
+warn() { printf '%s%s%s %s\n' "$YEL" "$PROG" "$RST" "$*" >&2; }
+die()  { printf '%s%s%s %s\n' "$RED" "$PROG" "$RST" "$*" >&2; exit 1; }
+
+usage() {
+    cat <<EOF
+${BOLD}pkg${RST} — 包管理器（Termux 兼容语法，底层 dpkg/apt）
+
+${BOLD}用法${RST}
+  pkg <命令> [参数...]
+
+${BOLD}命令${RST}
+  install <包...>        安装软件包
+  reinstall <包...>      重新安装（修复被破坏的包）
+  uninstall <包...>      卸载软件包（保留配置文件）
+  purge <包...>          卸载并删除配置文件
+  update                 刷新软件源索引
+  upgrade                升级所有已安装的包（full-upgrade）
+  autoclean              清理已过时的 .deb 缓存
+  clean                  清空整个 .deb 缓存
+  files <包...>          列出某个包安装的所有文件
+  search <关键词>        按名称/描述搜索（正则）
+  show <包...>           显示包的详细信息
+  list-all               列出仓库中所有可用包
+  list-installed         列出已安装的包
+  help                   显示本帮助
+  --version              显示版本
+
+${BOLD}示例${RST}
+  pkg update && pkg upgrade
+  pkg install nginx git htop
+  pkg install -y --no-install-recommends curl
+  pkg search '^python3-'
+  pkg files openssh-server
+  pkg uninstall nginx
+
+${BOLD}说明${RST}
+  · 命令语法对齐 Termux 的 pkg，但软件源是 Debian trixie，不是 Termux 仓库。
+  · 普通用户调用时写操作自动经 sudo 提权（Live 会话中 yunxiao 用户免密）。
+  · 等价的传统命令：apt / apt-get / apt-cache / dpkg-query 全部保留可用。
+
+${DIM}YunxiaoOS 1.0 · pkg $VERSION${RST}
+EOF
+}
+
+is_root() { [ "$(id -u)" -eq 0 ]; }
+
+# 写操作：需要 root，非 root 时经 sudo
+run_rw() {
+    if is_root; then
+        "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+    else
+        die "该操作需要 root 权限，但系统未安装 sudo"
+    fi
+}
+
+# 只读操作：直接执行
+run_ro() { "$@"; }
+
+# 包索引为空时（例如精简镜像清理过 /var/lib/apt/lists）自动补一次 update
+ensure_index() {
+    if ! compgen -G '/var/lib/apt/lists/*_Packages*' >/dev/null 2>&1; then
+        warn "软件源索引为空，先刷新一次索引…"
+        run_rw apt-get update || die "刷新索引失败，请检查网络与 /etc/apt/sources.list"
+    fi
+}
+
+need_args() {
+    [ "$#" -gt 0 ] || die "缺少参数。用 '$PROG help' 查看用法。"
+}
+
+cmd=${1:-}
+[ -n "$cmd" ] && shift
+
+case $cmd in
+    install|add)
+        need_args "$@"; ensure_index
+        say "安装：$*"
+        run_rw apt-get install "$@" ;;
+
+    reinstall)
+        need_args "$@"; ensure_index
+        say "重装：$*"
+        run_rw apt-get install --reinstall "$@" ;;
+
+    uninstall|remove)
+        need_args "$@"
+        say "卸载：$*"
+        run_rw apt-get remove "$@" ;;
+
+    purge)
+        need_args "$@"
+        say "卸载并清除配置：$*"
+        run_rw apt-get purge "$@" ;;
+
+    update)
+        say "刷新软件源索引…"
+        run_rw apt-get update ;;
+
+    upgrade)
+        say "升级已安装的软件包…"
+        run_rw apt-get update
+        run_rw apt-get full-upgrade "$@" ;;
+
+    autoclean)
+        say "清理过时的包缓存…"
+        run_rw apt-get autoclean ;;
+
+    clean)
+        say "清空包缓存…"
+        run_rw apt-get clean ;;
+
+    files)
+        need_args "$@"
+        run_ro dpkg-query -L "$@" ;;
+
+    search)
+        need_args "$@"
+        run_ro apt-cache search -- "$@" ;;
+
+    show)
+        need_args "$@"
+        run_ro apt-cache show -- "$@" ;;
+
+    list-all)
+        run_ro apt list 2>/dev/null ;;
+
+    list-installed)
+        run_ro apt list --installed 2>/dev/null ;;
+
+    help|'--help'|-h|'')
+        usage
+        [ -n "$cmd" ] || exit 1
+        exit 0 ;;
+
+    --version|-V)
+        printf '%s %s\n' "$PROG" "$VERSION" ;;
+
+    *)
+        warn "未知命令：$cmd"
+        printf '\n' >&2
+        usage >&2
+        exit 1 ;;
+esac

@@ -1,0 +1,333 @@
+#!/bin/bash
+# ============================================================
+#  yunxiao-install — YunxiaoOS 硬盘安装器
+#
+#  Live 环境专用。把当前运行的系统复制到目标磁盘并装好引导。
+#
+#  用法:
+#    sudo yunxiao-install                              # 交互式
+#    sudo yunxiao-install --disk=/dev/sda              # 指定盘
+#    sudo yunxiao-install --disk=/dev/sda \
+#         --user=me --pass=secret --host=mybox --yes   # 全自动
+#
+#  注意: 会清空目标磁盘全部分区，不可恢复。
+#  不支持: LVM / LUKS / 双系统保留（需要请手工分区后 --no-partition）
+# ============================================================
+set -Eeuo pipefail
+
+RED=$'\033[31m'; GRN=$'\033[32m'; YEL=$'\033[33m'; BLD=$'\033[1m'; RST=$'\033[0m'
+info() { printf '%s==>%s %s\n'  "$GRN" "$RST" "$*"; }
+warn() { printf '%s !!%s %s\n'  "$YEL" "$RST" "$*"; }
+die()  { printf '%s xx%s %s\n'  "$RED" "$RST" "$*" >&2; exit 1; }
+hr()   { printf '%s\n' "------------------------------------------------------------"; }
+
+TARGET_DISK=""
+NEW_USER=""
+NEW_PASS=""
+NEW_HOST="yunxiao"
+ASSUME_YES=0
+DO_PARTITION=1
+
+for a in "$@"; do
+    case "$a" in
+        --disk=*)      TARGET_DISK="${a#*=}" ;;
+        --user=*)      NEW_USER="${a#*=}" ;;
+        --pass=*)      NEW_PASS="${a#*=}" ;;
+        --host=*)      NEW_HOST="${a#*=}" ;;
+        --no-partition) DO_PARTITION=0 ;;
+        --yes|-y)      ASSUME_YES=1 ;;
+        -h|--help)     sed -n '2,20p' "$0"; exit 0 ;;
+        *)             die "未知参数: $a" ;;
+    esac
+done
+
+# ---------- 环境校验 ----------
+[ "$(id -u)" -eq 0 ] || die "必须 root 运行：sudo $0"
+[ -d /run/live ] || die "未检测到 Live 环境（/run/live 不存在）"
+command -v parted  >/dev/null || die "缺少 parted"
+command -v rsync   >/dev/null || die "缺少 rsync"
+
+ARCH_OK=0
+case "$(uname -m)" in
+    x86_64|amd64)  GRUB_TARGET="x86_64-efi"; BIOS_TARGET="i386-pc"; ARCH_OK=1 ;;
+    aarch64|arm64) GRUB_TARGET="arm64-efi";  BIOS_TARGET="";        ARCH_OK=1 ;;
+esac
+[ "$ARCH_OK" -eq 1 ] || die "不支持的架构: $(uname -m)"
+
+if [ -d /sys/firmware/efi ]; then
+    BOOTMODE="uefi"
+else
+    BOOTMODE="bios"
+    [ -n "$BIOS_TARGET" ] || die "arm64 机器无法使用传统 BIOS 引导，请在 UEFI 模式下启动 Live"
+fi
+
+# ---------- 选盘 ----------
+list_disks() {
+    printf '%s\n' "  设备            容量     型号"
+    lsblk -dno NAME,SIZE,MODEL 2>/dev/null | while read -r n s m; do
+        case "$n" in
+            loop*|sr*|ram*|zram*) continue ;;
+        esac
+        printf '  %-14s %-8s %s\n' "/dev/$n" "$s" "${m:-—}"
+    done
+}
+
+# 判断是否是 Live 启动盘（不能装到它上面）
+is_live_disk() {
+    local d="$1"
+    lsblk -no MOUNTPOINT "$d" 2>/dev/null | grep -qE '^\s*/run/live|/run/live' && return 0
+    lsblk -no MOUNTPOINT "$d" 2>/dev/null | grep -qE '^\s*/\s*$' && return 0
+    return 1
+}
+
+if [ -z "$TARGET_DISK" ]; then
+    hr
+    printf '%s目标磁盘%s\n' "$BLD" "$RST"
+    hr
+    list_disks
+    hr
+    printf '输入要安装到的磁盘（如 /dev/sda），留空退出: '
+    read -r TARGET_DISK
+    [ -n "$TARGET_DISK" ] || die "已取消"
+fi
+
+[ -b "$TARGET_DISK" ] || die "不是块设备: $TARGET_DISK"
+is_live_disk "$TARGET_DISK" && die "$TARGET_DISK 是当前 Live 启动盘，不能装到自身"
+
+DISK_SIZE=$(lsblk -dno SIZE "$TARGET_DISK" | tr -d ' ')
+[ -n "$DISK_SIZE" ] || die "无法读取磁盘容量"
+
+# ---------- 用户信息 ----------
+if [ -z "$NEW_USER" ]; then
+    printf '用户名 [yunxiao]: '; read -r NEW_USER; NEW_USER="${NEW_USER:-yunxiao}"
+fi
+if [ -z "$NEW_PASS" ]; then
+    while :; do
+        printf '密码: '; read -rs NEW_PASS; echo
+        printf '再输一次: '; read -rs p2; echo
+        [ "$NEW_PASS" = "$p2" ] && [ -n "$NEW_PASS" ] && break
+        warn "两次输入不一致或为空，重试"
+    done
+fi
+expr "$NEW_USER" : '^[a-z_][a-z0-9_-]*$' >/dev/null \
+    || die "用户名只能是小写字母/数字/下划线短横，且不能以数字开头"
+
+[ "$ASSUME_YES" -eq 1 ] || {
+    hr
+    printf '%s即将执行%s\n' "$BLD" "$RST"
+    printf '  目标磁盘  %s  (%s)\n' "$TARGET_DISK" "$DISK_SIZE"
+    printf '  引导模式  %s\n' "$BOOTMODE"
+    printf '  用户名    %s\n' "$NEW_USER"
+    printf '  主机名    %s\n' "$NEW_HOST"
+    printf '  分区方案  %s\n' "$( [ "$DO_PARTITION" -eq 1 ] && echo 'GPT + ESP 512M + root 剩余' || echo '沿用现有分区' )"
+    hr
+    printf '%s目标磁盘上的所有数据将被清空且不可恢复。%s\n' "$RED" "$RST"
+    printf '确认请输入 %sYES%s: ' "$BLD" "$RST"
+    read -r ans
+    [ "$ans" = "YES" ] || die "已取消"
+}
+
+# ---------- 分区 ----------
+part_name() {
+    local d="$1" n="$2"
+    case "$d" in
+        *[0-9]) echo "${d}p${n}" ;;
+        *)      echo "${d}${n}" ;;
+    esac
+}
+
+if [ "$DO_PARTITION" -eq 1 ]; then
+    info "分区 $TARGET_DISK"
+    umount -R "${TARGET_DISK}"* 2>/dev/null || true
+    swapoff -a 2>/dev/null || true
+    wipefs -a "$TARGET_DISK" >/dev/null 2>&1 || true
+    parted -s "$TARGET_DISK" mklabel gpt
+    if [ "$BOOTMODE" = "uefi" ]; then
+        parted -s "$TARGET_DISK" mkpart ESP fat32 1MiB 513MiB
+        parted -s "$TARGET_DISK" set 1 esp on
+        parted -s "$TARGET_DISK" mkpart root ext4 513MiB 100%
+        ESP_PART="$(part_name "$TARGET_DISK" 1)"
+        ROOT_PART="$(part_name "$TARGET_DISK" 2)"
+    else
+        parted -s "$TARGET_DISK" mkpart bios_grub 1MiB 3MiB
+        parted -s "$TARGET_DISK" set 1 bios_grub on
+        parted -s "$TARGET_DISK" mkpart root ext4 3MiB 100%
+        ESP_PART=""
+        ROOT_PART="$(part_name "$TARGET_DISK" 2)"
+    fi
+    sleep 1; partprobe "$TARGET_DISK" 2>/dev/null || true; sleep 1
+
+    [ -b "$ROOT_PART" ] || die "分区未就绪: $ROOT_PART"
+
+    info "格式化"
+    [ -n "$ESP_PART" ] && mkfs.fat -F 32 -n ESP "$ESP_PART" >/dev/null
+    mkfs.ext4 -F -L YUNXIAO "$ROOT_PART" >/dev/null
+else
+    printf '根分区设备: '; read -r ROOT_PART
+    [ -b "$ROOT_PART" ] || die "不是块设备: $ROOT_PART"
+    ESP_PART=""
+    if [ "$BOOTMODE" = "uefi" ]; then
+        printf 'EFI 分区设备: '; read -r ESP_PART
+        [ -b "$ESP_PART" ] || die "不是块设备: $ESP_PART"
+    fi
+fi
+
+# ---------- 挂载 ----------
+TARGET=/target
+mkdir -p "$TARGET"
+umount -R "$TARGET" 2>/dev/null || true
+mount "$ROOT_PART" "$TARGET"
+
+if [ -n "$ESP_PART" ]; then
+    mkdir -p "$TARGET/boot/efi"
+    mount "$ESP_PART" "$TARGET/boot/efi"
+fi
+
+# ---------- 复制系统 ----------
+find_squash() {
+    local c
+    for c in /run/live/rootfs/filesystem.squashfs \
+             /lib/live/mount/rootfs/filesystem.squashfs; do
+        [ -d "$c" ] && { echo "$c"; return 0; }
+    done
+    return 1
+}
+
+SRC_URL=/          # 默认从当前根复制
+SQUASH_MNT=""
+if SQ="$(find_squash)"; then
+    info "使用镜像 squashfs: $SQ"
+    SRC_URL="$SQ"
+elif [ -e /run/live/medium/live/filesystem.squashfs ]; then
+    SQUASH_MNT=/mnt/yunxiao-squash
+    mkdir -p "$SQUASH_MNT"
+    mount -o loop,ro /run/live/medium/live/filesystem.squashfs "$SQUASH_MNT"
+    SRC_URL="$SQUASH_MNT"
+    info "挂载镜像 squashfs 到 $SQUASH_MNT"
+else
+    warn "未找到 squashfs，从运行中的根文件系统复制（可能含少量缓存）"
+fi
+
+info "复制系统文件（这一步需要几分钟）"
+rsync -aAXH --info=progress2 \
+    --exclude=/proc/* --exclude=/sys/* --exclude=/dev/* \
+    --exclude=/run/* --exclude=/tmp/* --exclude=/mnt/* \
+    --exclude=/media/* --exclude=/lost+found \
+    --exclude=/target --exclude=/boot/efi/* \
+    --exclude=/var/cache/apt/archives/*.deb \
+    "$SRC_URL"/ "$TARGET"/
+
+[ -n "$SQUASH_MNT" ] && umount "$SQUASH_MNT" 2>/dev/null || true
+
+# ---------- fstab ----------
+info "生成 /etc/fstab"
+ROOT_UUID="$(blkid -s UUID -o value "$ROOT_PART")"
+: > "$TARGET/etc/fstab"
+{
+    printf '# <file system>  <mount point>  <type>  <options>  <dump>  <pass>\n'
+    printf 'UUID=%s  /  ext4  errors=remount-ro  0  1\n' "$ROOT_UUID"
+    if [ -n "$ESP_PART" ]; then
+        ESP_UUID="$(blkid -s UUID -o value "$ESP_PART")"
+        printf 'UUID=%s  /boot/efi  vfat  umask=0077  0  1\n' "$ESP_UUID"
+    fi
+} >> "$TARGET/etc/fstab"
+
+# ---------- chroot 准备 ----------
+info "进入 chroot 配置"
+for m in dev dev/pts proc sys; do
+    mkdir -p "$TARGET/$m"
+    mount --rbind "/$m" "$TARGET/$m"
+done
+if [ -d /sys/firmware/efi/efivars ]; then
+    mkdir -p "$TARGET/sys/firmware/efi/efivars"
+    mount --rbind /sys/firmware/efi/efivars "$TARGET/sys/firmware/efi/efivars" 2>/dev/null || true
+fi
+cp -f /etc/resolv.conf "$TARGET/etc/resolv.conf" 2>/dev/null || true
+
+trap 'info "清理挂载"; umount -R "$TARGET" 2>/dev/null || true' EXIT
+
+CHROOT() {
+    chroot "$TARGET" env -i HOME=/root TERM=xterm \
+        PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+        DEBIAN_FRONTEND=noninteractive "$@"
+}
+
+# 主机名
+printf '%s\n' "$NEW_HOST" > "$TARGET/etc/hostname"
+cat > "$TARGET/etc/hosts" <<EOF
+127.0.0.1   localhost
+127.0.1.1   ${NEW_HOST}
+::1         localhost ip6-localhost ip6-loopback
+ff02::1     ip6-allnodes
+ff02::2     ip6-allrouters
+EOF
+
+# 清理 live 痕迹
+rm -rf "$TARGET/etc/live" "$TARGET/usr/sbin/policy-rc.d"
+rm -f  "$TARGET"/usr/bin/qemu-*-static 2>/dev/null || true
+: > "$TARGET/etc/machine-id"
+
+# 用户
+info "创建用户 $NEW_USER"
+CHROOT userdel -r yunxiao >/dev/null 2>&1 || true
+CHROOT useradd -m -s /bin/bash -G sudo,audio,video,plugdev,netdev,cdrom "$NEW_USER" 2>/dev/null \
+    || CHROOT useradd -m -s /bin/bash "$NEW_USER"
+printf '%s:%s\n' "$NEW_USER" "$NEW_PASS" | CHROOT chpasswd
+CHROOT passwd -l root >/dev/null 2>&1 || true
+mkdir -p "$TARGET/etc/sudoers.d"
+printf '%s ALL=(ALL:ALL) ALL\n' "$NEW_USER" > "$TARGET/etc/sudoers.d/90-installer"
+chmod 0440 "$TARGET/etc/sudoers.d/90-installer"
+
+# initramfs（fstab 变更后必须重建）
+info "重建 initramfs"
+CHROOT update-initramfs -u -k all
+
+# 引导
+info "安装引导程序 ($BOOTMODE / $GRUB_TARGET)"
+# 前置校验：grub-install 由 grub2-common 提供，grub-*-bin 只有模块
+CHROOT sh -c 'command -v grub-install >/dev/null' \
+    || die "目标系统缺少 grub-install（缺包 grub2-common），无法写入引导"
+mkdir -p "$TARGET/etc/default"
+if [ -f "$TARGET/etc/default/grub" ]; then
+    sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=5/' "$TARGET/etc/default/grub"
+    sed -i 's/^GRUB_DISTRIBUTOR=.*/GRUB_DISTRIBUTOR="YunxiaoOS"/' "$TARGET/etc/default/grub"
+    grep -q '^GRUB_DISTRIBUTOR' "$TARGET/etc/default/grub" \
+        || echo 'GRUB_DISTRIBUTOR="YunxiaoOS"' >> "$TARGET/etc/default/grub"
+fi
+
+if [ "$BOOTMODE" = "uefi" ]; then
+    CHROOT grub-install --target="$GRUB_TARGET" \
+        --efi-directory=/boot/efi \
+        --bootloader-id=YunxiaoOS \
+        --no-nvram --recheck
+    # 兜底 removable 路径，防止固件不认 NVRAM 项
+    CHROOT grub-install --target="$GRUB_TARGET" \
+        --efi-directory=/boot/efi \
+        --bootloader-id=YunxiaoOS \
+        --removable --recheck || warn "removable 引导安装失败（不致命）"
+else
+    CHROOT grub-install --target="$BIOS_TARGET" --recheck "$TARGET_DISK"
+fi
+
+CHROOT update-grub
+
+# 服务
+CHROOT systemctl enable NetworkManager >/dev/null 2>&1 || true
+CHROOT systemctl enable ssh >/dev/null 2>&1 || true
+
+trap - EXIT
+info "卸载目标文件系统"
+sync
+umount -R "$TARGET" 2>/dev/null || true
+
+# ---------- 完成 ----------
+hr
+printf '%s安装完成%s\n' "$BLD$GRN" "$RST"
+hr
+printf '  系统      YunxiaoOS（已安装到 %s）\n' "$TARGET_DISK"
+printf '  根分区    %s\n' "$ROOT_PART"
+[ -n "$ESP_PART" ] && printf '  EFI 分区  %s\n' "$ESP_PART"
+printf '  用户      %s\n' "$NEW_USER"
+printf '  引导      %s\n' "$BOOTMODE"
+hr
+printf '请拔出安装介质后重启：%sreboot%s\n' "$BLD" "$RST"

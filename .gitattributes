@@ -1,0 +1,10 @@
+* text=auto eol=lf
+
+# 二进制/资源文件不做换行转换
+*.iso   binary
+*.img   binary
+*.png   binary
+*.jpg   binary
+*.gz    binary
+*.xz    binary
+*.svg   text eol=lf
